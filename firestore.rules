@@ -1,0 +1,211 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model / Modelo de Datos Asumido
+// ===============================================================
+//
+// Collection: products/{productId}
+//   - name: string (required, 1..150 chars) - Nombre del producto
+//   - description: string (required, 0..2000 chars) - Descripción del producto
+//   - price: number (required, >= 0 y <= 1,000,000) - Precio unitario
+//   - stock: number/int (required, >= 0 y <= 1,000,000) - Stock disponible
+//   - category: string (required, 1..100 chars) - Categoría del producto
+//   - imageUrl: string (required, URL http/https o vacío "", <= 2048 chars) - Imagen del producto
+//   - isFeatured: bool (required) - Indica si el producto es destacado
+//   - createdAt: timestamp | string (optional on update, immutable if already set) - Fecha de creación
+//
+// Collection: orders/{orderId}
+//   - customerName: string (required, 1..150 chars) - Nombre del cliente (PII)
+//   - customerPhone: string (required, 5..30 chars) - Teléfono del cliente (PII)
+//   - customerAddress: string (required, 5..300 chars) - Dirección de envío (PII)
+//   - paymentMethod: string (required, 'Yape' | 'Plin' | 'Tarjeta' | 'Contraentrega') - Método de pago
+//   - items: list (required, 1..100 elementos) - Lista de productos del pedido
+//   - total: number (required, > 0 y <= 10,000,000) - Total del pedido
+//   - status: string (required, 'Pendiente' | 'Pagado' | 'Enviado'; solo 'Pendiente' al crear) - Estado del pedido
+//   - createdAt: timestamp (required, reciente al crear, inmutable al actualizar) - Fecha de creación
+//
+// Security Model / Modelo de Seguridad:
+//   - Single-admin via Firebase Email/Password Authentication.
+//   - IMPORTANT: Disable public user registration in Firebase Console (or switch
+//     to custom claims) because any authenticated user has admin privileges here.
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions / Funciones Auxiliares
+    // ===============================================================
+
+    // Check if the user is authenticated (Admin)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource (kept for extensibility)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID hasn't been tampered with on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure UID field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string length on a document field
+    function validStringLength(data, field, minLen, maxLen) {
+      return data[field] is string &&
+        data[field].size() >= minLen &&
+        data[field].size() <= maxLen;
+    }
+
+    // Validate URL format (http/https only, or empty string when image is not yet set)
+    function isValidImageUrl(url) {
+      return url is string &&
+        url.size() <= 2048 &&
+        (url == '' || url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    // Validate ISO 8601 date string format (YYYY-MM-DDTHH:MM:SS...)
+    function isValidDateString(dateStr) {
+      return dateStr is string &&
+        dateStr.size() <= 40 &&
+        dateStr.matches('^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}.*Z?$');
+    }
+
+    // Validate a timestamp is recent (within the last 5 minutes and not in the future)
+    // Works with serverTimestamp() and client Timestamp.now()
+    function isRecent(time) {
+      return time is timestamp &&
+        time > request.time - duration.value(5, 'm') &&
+        time <= request.time;
+    }
+
+    // Validate immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate non-empty list with upper bound to prevent DoS/resource exhaustion
+    function isValidNonEmptyList(items, maxSize) {
+      return items is list &&
+        items.size() > 0 &&
+        items.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators / Validadores de Dominio
+    // ===============================================================
+
+    // Validates product documents on both create and update
+    function isValidProduct(data) {
+      let allowedFields = [
+        'name', 'description', 'price', 'stock',
+        'category', 'imageUrl', 'isFeatured', 'createdAt'
+      ];
+      let requiredFields = [
+        'name', 'description', 'price', 'stock',
+        'category', 'imageUrl', 'isFeatured'
+      ];
+
+      return hasOnlyAllowedFields(allowedFields) &&
+        hasRequiredFields(requiredFields) &&
+        validStringLength(data, 'name', 1, 150) &&
+        validStringLength(data, 'description', 0, 2000) &&
+        data.price is number && data.price >= 0 && data.price <= 1000000 &&
+        data.stock is number && data.stock >= 0 && data.stock <= 1000000 &&
+        validStringLength(data, 'category', 1, 100) &&
+        isValidImageUrl(data.imageUrl) &&
+        data.isFeatured is bool &&
+        (!('createdAt' in data) ||
+          data.createdAt is timestamp ||
+          isValidDateString(data.createdAt));
+    }
+
+    // Validates order documents on both create and update
+    function isValidOrder(data) {
+      let allowedFields = [
+        'customerName', 'customerPhone', 'customerAddress',
+        'paymentMethod', 'items', 'total', 'status', 'createdAt'
+      ];
+      let validPaymentMethods = ['Yape', 'Plin', 'Tarjeta', 'Contraentrega'];
+      let validStatuses = ['Pendiente', 'Pagado', 'Enviado'];
+
+      return hasOnlyAllowedFields(allowedFields) &&
+        hasRequiredFields(allowedFields) &&
+        validStringLength(data, 'customerName', 1, 150) &&
+        validStringLength(data, 'customerPhone', 5, 30) &&
+        validStringLength(data, 'customerAddress', 5, 300) &&
+        data.paymentMethod is string && data.paymentMethod in validPaymentMethods &&
+        isValidNonEmptyList(data.items, 100) &&
+        data.total is number && data.total > 0 && data.total <= 10000000 &&
+        data.status is string && data.status in validStatuses &&
+        data.createdAt is timestamp;
+    }
+
+    // ===============================================================
+    // Collection Rules / Reglas por Colección
+    // ===============================================================
+
+    // Products catalog / Catálogo de productos
+    // - Lectura pública para visitantes de la tienda.
+    // - Creación, actualización y eliminación solo para usuarios autenticados (admin).
+    match /products/{productId} {
+      allow read: if true;
+
+      allow create: if isAuthenticated() &&
+        isValidProduct(request.resource.data);
+
+      allow update: if isAuthenticated() &&
+        isValidProduct(request.resource.data) &&
+        // If createdAt existed on creation, prevent altering it on update
+        (!('createdAt' in resource.data) ||
+          !('createdAt' in request.resource.data) ||
+          request.resource.data.createdAt == resource.data.createdAt);
+
+      allow delete: if isAuthenticated();
+    }
+
+    // Customer orders / Pedidos de clientes
+    // - Creación pública para permitir compras como invitado (siempre con status 'Pendiente').
+    // - Lectura, actualización y eliminación solo para usuarios autenticados (admin),
+    //   protegiendo la información personal (PII) del cliente.
+    match /orders/{orderId} {
+      allow create: if isValidOrder(request.resource.data) &&
+        request.resource.data.status == 'Pendiente' &&
+        isRecent(request.resource.data.createdAt);
+
+      allow read: if isAuthenticated();
+
+      allow update: if isAuthenticated() &&
+        isValidOrder(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+
+      allow delete: if isAuthenticated();
+    }
+
+    // ===============================================================
+    // Default Deny / Denegación por Defecto
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
