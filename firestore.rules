@@ -10,7 +10,7 @@ rules_version = '2';
 //   - price: number (required, >= 0 y <= 1,000,000) - Precio unitario
 //   - stock: number/int (required, >= 0 y <= 1,000,000) - Stock disponible
 //   - category: string (required, 1..100 chars) - Categoría del producto
-//   - imageUrl: string (required, URL http/https o vacío "", <= 2048 chars) - Imagen del producto
+//   - imageUrl: string (required, vacío "", URL http/https <= 2048 chars o Data URI base64 de imagen <= 500,000 chars) - Imagen del producto
 //   - isFeatured: bool (required) - Indica si el producto es destacado
 //   - createdAt: timestamp | string (optional on update, immutable if already set) - Fecha de creación
 //
@@ -76,11 +76,16 @@ service cloud.firestore {
         data[field].size() <= maxLen;
     }
 
-    // Validate URL format (http/https only, or empty string when image is not yet set)
+    // Validate image URL format:
+    // - Empty string when image is not yet set
+    // - Standard http/https URL (<= 2048 chars)
+    // - Compressed base64 image Data URI (<= 500000 chars)
     function isValidImageUrl(url) {
-      return url is string &&
-        url.size() <= 2048 &&
-        (url == '' || url.matches('^https://.*') || url.matches('^http://.*'));
+      return url is string && (
+        url == '' ||
+        (url.size() <= 2048 && (url.matches('^https://.*') || url.matches('^http://.*'))) ||
+        (url.size() <= 500000 && url.matches('^data:image/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$'))
+      );
     }
 
     // Validate ISO 8601 date string format (YYYY-MM-DDTHH:MM:SS...)
